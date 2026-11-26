@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from .config import Settings
 from .database import PgClusterAdapter
+from .pool import PoolError, QuerySlotsFull
 from .state import PHASE_NORMAL, StateStore, SwitchError
 from .switcher import Switcher
 
@@ -35,6 +36,17 @@ class SwitchIn(BaseModel):
 
 class ReplayIn(BaseModel):
     node: Optional[str] = None
+
+
+def _pool_stats(adapter: object) -> Optional[dict]:
+    """真实 PgClusterAdapter 提供连接池统计；测试用假适配器可能没有。"""
+    getter = getattr(adapter, "pool_stats", None)
+    if callable(getter):
+        try:
+            return getter()
+        except Exception:
+            logger.exception("读取连接池统计失败")
+    return None
 
 
 def _make_lifespan(settings: Settings, store: StateStore,
@@ -73,6 +85,13 @@ def _make_lifespan(settings: Settings, store: StateStore,
             thread.start()
         logger.info("应用启动完成，当前状态：%s", store.load().public_view())
         yield
+        # 关闭连接池中的空闲应用连接；使用中的随进程退出回收。
+        try:
+            pool = getattr(adapter, "pool", None)
+            if pool is not None:
+                pool.close_all_idle()
+        except Exception:
+            logger.exception("关闭空闲应用连接时出错")
 
     return lifespan
 
@@ -110,10 +129,25 @@ def create_app(
     def status() -> dict:
         state = store.load()
         nodes = [adapter.node_status(name) for name in ("A", "B")]
+        pool_stats = _pool_stats(adapter)
         return {
             "cluster": state.public_view(),
             "nodes": nodes,
+            # 连接配额/累计新建数同时放在顶层和 pool 字段，方便页面与脚本读取。
+            "pool": pool_stats,
+            "connections": pool_stats,
+            # 顶层标量别名，便于不同脚本直接取值。
+            "connections_created_total": (pool_stats or {}).get("created_total"),
+            "app_connections_created_total": (pool_stats or {}).get("created_total"),
         }
+
+    @app.get("/api/pool/stats")
+    @app.get("/api/pool")
+    def pool_stats_endpoint() -> dict:
+        stats = _pool_stats(adapter)
+        if stats is None:
+            return {"pooled": False, "message": "当前适配器未提供连接池统计"}
+        return stats
 
     # ---------------- 示例记录 ---------------- #
     @app.post("/api/records", status_code=201)
@@ -149,16 +183,74 @@ def create_app(
             raise HTTPException(status_code=502, detail={"error": "DB_ERROR", "message": text})
 
     @app.get("/api/records")
-    def get_records(node: Optional[str] = None, limit: int = 50) -> dict:
+    def get_records(
+        node: Optional[str] = None,
+        limit: int = 50,
+        sleep: Optional[float] = None,
+        delay: Optional[float] = None,
+    ) -> dict:
         state = store.load()
         target = node or state.leader
         if target not in ("A", "B"):
             raise HTTPException(400, detail={"error": "BAD_NODE", "message": "node 只能是 A 或 B"})
+        # sleep/delay 仅用于自测“3 个查询名额被慢查询占满”，普通查询不传。
+        hold = sleep if sleep is not None else delay
+        hold = min(max(0.0, float(hold or 0.0)), 120.0)
         try:
-            rows = adapter.list_records(target, limit=min(max(1, limit), 200))
+            # 仅在自测慢查询时传 hold_seconds，保持对旧适配器签名的兼容。
+            if hold > 0:
+                rows = adapter.list_records(
+                    target, limit=min(max(1, limit), 200), hold_seconds=hold
+                )
+            else:
+                rows = adapter.list_records(target, limit=min(max(1, limit), 200))
+        except QuerySlotsFull as exc:
+            # 3 个名额都已借出或正在建连：不排队，按平台重试约定返回 503。
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "QUERY_SLOTS_FULL",
+                    "message": "查询名额已满（A/B 共享 3 个，均在查询或建连中），请稍后重试",
+                    "retryable": True,
+                    "pool": exc.stats,
+                },
+                headers={"Retry-After": "2"},
+            )
+        except PoolError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "DB_CAPACITY",
+                    "message": f"数据库连接繁忙，请稍后重试：{exc}",
+                    "retryable": True,
+                },
+                headers={"Retry-After": "2"},
+            )
         except Exception as exc:
             raise HTTPException(502, detail={"error": "DB_ERROR", "message": str(exc).strip()})
         return {"node": target, "count": len(rows), "records": rows}
+
+    # ---------------- 自测/演示：主动占用查询名额 ---------------- #
+    @app.get("/api/diag/slow-query")
+    def diag_slow_query(node: str = "A", seconds: float = 5.0) -> dict:
+        if node not in ("A", "B"):
+            raise HTTPException(400, detail={"error": "BAD_NODE", "message": "node 只能是 A 或 B"})
+        seconds = min(max(0.0, seconds), 120.0)
+        hold = getattr(adapter, "hold_query_slot", None)
+        if not callable(hold):
+            raise HTTPException(404, detail={"error": "NOT_SUPPORTED",
+                                             "message": "当前适配器不支持慢查询钩子"})
+        try:
+            return hold(node, seconds)
+        except QuerySlotsFull as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={"error": "QUERY_SLOTS_FULL",
+                        "message": "查询名额已满，请稍后重试", "pool": exc.stats},
+                headers={"Retry-After": "2"},
+            )
+        except Exception as exc:
+            raise HTTPException(502, detail={"error": "DB_ERROR", "message": str(exc).strip()})
 
     # ---------------- 单向切换 ---------------- #
     @app.post("/api/switch")

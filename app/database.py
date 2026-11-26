@@ -1,6 +1,12 @@
 """PostgreSQL 适配器与示例记录表的数据访问。
 
-连接一律短连接（每次操作新建），切换期拓扑变化时不会持有失效长连接。
+连接策略（两类操作分开）：
+
+- **检修记录的录入/查询**走 :class:`app.pool.AppConnectionManager`：
+  A/B 共享、可复用，全局最多 4 条应用连接（3 查询名额 + 1 录入预留）。
+- **管理操作**（切换编排、角色/围栏、promote、回放控制、节点状态）沿用
+  原来的方式：每次操作新开 admin 短连接，用完即关，不进连接池。
+  启动建表 ``ensure_schema`` 同样是一次性短连接。
 """
 from __future__ import annotations
 
@@ -11,6 +17,7 @@ from typing import Any, Dict, List, Optional
 import psycopg
 
 from .config import NodeConfig, Settings
+from .pool import AppConnectionManager
 from .state import SwitchError
 
 logger = logging.getLogger(__name__)
@@ -34,6 +41,18 @@ class PgClusterAdapter:
             settings.node_a.name: settings.node_a,
             settings.node_b.name: settings.node_b,
         }
+        # 录入/查询专用的复用连接管理器（A/B 共享 4 条硬上限）。
+        self.pool = AppConnectionManager(
+            dsn_for=lambda node: self._dsn(node, admin=False),
+            nodes=tuple(self._nodes.keys()),
+            max_total=settings.app_max_connections,
+            query_slots=settings.app_query_slots,
+            connector=lambda dsn: psycopg.connect(dsn, autocommit=True),
+        )
+
+    def pool_stats(self) -> Dict[str, Any]:
+        """供 /api/status 与 /api/pool/stats 展示连接累计新建数等指标。"""
+        return self.pool.stats()
 
     def _dsn(self, node: str, admin: bool = False) -> str:
         try:
@@ -211,9 +230,10 @@ class PgClusterAdapter:
         with self._connect(leader) as conn, conn.cursor() as cur:
             cur.execute(CREATE_TABLE_SQL)
 
-    # --- 示例记录读写 -------------------------------------------------- #
+    # --- 示例记录读写（复用连接池） ----------------------------------- #
     def insert_record(self, node: str, content: str) -> Dict[str, Any]:
-        with self._connect(node) as conn, conn.cursor() as cur:
+        # purpose="write"：占独立的录入预留名额，不被 3 个查询名额阻塞。
+        with self.pool.connection(node, purpose="write") as conn, conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO demo_records (content, written_by) "
                 "VALUES (%s, %s) RETURNING id, content, written_by, created_at",
@@ -228,8 +248,13 @@ class PgClusterAdapter:
             "node": node,
         }
 
-    def list_records(self, node: str, limit: int = 50) -> List[Dict[str, Any]]:
-        with self._connect(node) as conn, conn.cursor() as cur:
+    def list_records(self, node: str, limit: int = 50,
+                     hold_seconds: float = 0.0) -> List[Dict[str, Any]]:
+        # purpose="query"：占全局 3 个查询名额之一；hold_seconds 仅用于
+        # 自测/演示“名额被慢查询占满”的场景（在同一借出连接上 pg_sleep）。
+        with self.pool.connection(node, purpose="query") as conn, conn.cursor() as cur:
+            if hold_seconds and hold_seconds > 0:
+                cur.execute("SELECT pg_sleep(%s)", (float(hold_seconds),))
             cur.execute(
                 "SELECT id, content, written_by, created_at "
                 "FROM demo_records ORDER BY id DESC LIMIT %s",
@@ -246,3 +271,10 @@ class PgClusterAdapter:
             }
             for r in rows
         ]
+
+    def hold_query_slot(self, node: str, seconds: float) -> Dict[str, Any]:
+        """自测钩子：在查询名额内执行 pg_sleep，返回后释放名额。"""
+        started = time.time()
+        self.list_records(node, limit=1, hold_seconds=seconds)
+        return {"node": node, "held_seconds": seconds,
+                "elapsed": round(time.time() - started, 3)}

@@ -1,0 +1,19 @@
+# Docker 构建上下文（仓库根）排除本地自测产物，避免把数百 MB 二进制/数据/依赖打进 context
+.git
+.pydeps
+.bootstrap
+.local-pg
+pg-local
+pgtest
+pgpool
+pgdata-local
+pgdata2
+pgdata3
+pgdata4
+pgdata5
+**/__pycache__/
+*.pyc
+.pytest_cache
+tests
+compose/demo.sh
+*.log

@@ -50,7 +50,11 @@ services:
       - demo-net
 
   web:
-    build: ./web
+    # Dockerfile 里要 COPY 仓库根的 app/，所以构建上下文必须是仓库根（..），
+    # 而不是 ./web（该目录只有 Dockerfile 和 requirements.txt）。
+    build:
+      context: ..
+      dockerfile: compose/web/Dockerfile
     container_name: demo-web
     depends_on:
       primary:
@@ -69,6 +73,9 @@ services:
       SWITCH_TIMEOUT: ${SWITCH_TIMEOUT:-20}
       POLL_INTERVAL: ${POLL_INTERVAL:-1}
       PROMOTE_WAIT_SECONDS: ${PROMOTE_WAIT_SECONDS:-30}
+      # A/B 两库应用连接总上限 4（3 查询名额 + 1 录入预留）
+      APP_MAX_CONNECTIONS: ${APP_MAX_CONNECTIONS:-4}
+      APP_QUERY_SLOTS: ${APP_QUERY_SLOTS:-3}
     volumes:
       - web-state:/data/state
     ports:

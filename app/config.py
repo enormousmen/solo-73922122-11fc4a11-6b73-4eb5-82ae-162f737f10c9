@@ -35,6 +35,10 @@ class Settings:
     poll_interval: float
     promote_wait_seconds: int
     background_worker: bool = True
+    # 单个网页服务在 A/B 两库的应用连接硬上限，以及其中的全局查询名额；
+    # max_connections - query_slots 即预留给当前主库录入的名额（默认 1）。
+    app_max_connections: int = 4
+    app_query_slots: int = 3
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -66,4 +70,6 @@ class Settings:
             poll_interval=float(os.getenv("POLL_INTERVAL", "1")),
             promote_wait_seconds=int(os.getenv("PROMOTE_WAIT_SECONDS", "30")),
             background_worker=os.getenv("ENABLE_BACKGROUND_WORKER", "1") not in ("0", "false", "False"),
+            app_max_connections=int(os.getenv("APP_MAX_CONNECTIONS", "4")),
+            app_query_slots=int(os.getenv("APP_QUERY_SLOTS", "3")),
         )

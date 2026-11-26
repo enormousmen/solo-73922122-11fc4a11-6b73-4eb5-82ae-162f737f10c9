@@ -76,6 +76,19 @@
     </section>
   </div>
 
+  <section class="card" id="pool-card">
+    <h2>应用连接复用与限额
+      <span class="muted">（A+B 总共最多 4 条应用连接 ＝ 3 个查询名额 ＋ 1 个录入预留；每 2 秒刷新）</span>
+    </h2>
+    <div id="pool-stats" data-testid="pool-stats"><span class="muted">等待数据…</span></div>
+    <form id="diag-form" style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;">
+      <button type="button" id="slow-a">在 A 占用 1 个查询名额 8 秒</button>
+      <button type="button" id="slow-b">在 B 占用 1 个查询名额 8 秒</button>
+      <button type="button" id="burst4-a" class="danger">并发 4 个 A 慢查询（验证第 4 个提示重试）</button>
+      <span id="diag-msg" class="muted" style="align-self:center;"></span>
+    </form>
+  </section>
+
   <section class="card">
     <h2>单向切换 / 回放控制</h2>
     <form id="switch-form" style="margin-bottom:10px">
@@ -110,17 +123,70 @@ async function api(path, opts={}) {
   const data = await resp.json().catch(()=>({}));
   if (!resp.ok) {
     const detail = data.detail;
-    const msg = typeof detail === "object" && detail ? JSON.stringify(detail) : (detail || resp.statusText);
+    let msg;
+    if (detail && typeof detail === "object") {
+      msg = detail.message || detail.error || JSON.stringify(detail);
+    } else {
+      msg = detail || resp.statusText;
+    }
     const err = new Error(msg); err.status = resp.status; err.data = data; throw err;
   }
   return data;
 }
 function esc(s){ return String(s??"").replace(/[&<>"]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 
+function renderPool(p) {
+  const box = $("pool-stats");
+  if (!p) { box.innerHTML = '<span class="muted">当前适配器未提供连接池统计</span>'; return; }
+  const nodeRow = (n) => {
+    const x = (p.nodes || {})[n] || {};
+    return `<tr><td><b>${n}</b></td>
+      <td data-testid="node-${n}-created">${esc(x.created_total ?? "-")}</td>
+      <td>${esc(x.in_use ?? "-")}</td><td>${esc(x.connecting ?? "-")}</td>
+      <td>${esc(x.idle ?? "-")}</td><td>${esc(x.closed_total ?? "-")}</td></tr>`;
+  };
+  box.innerHTML = `
+    <div style="display:flex;gap:24px;flex-wrap:wrap;align-items:baseline;margin-bottom:10px;">
+      <div>应用连接累计新建数
+        <b style="font-size:22px;color:#1f6feb;" data-testid="conn-created-total" id="conn-created-total">${esc(p.created_total)}</b>
+        <span class="muted">（启动以来；别名 cumulative_created=${esc(p.cumulative_created)}）</span>
+      </div>
+      <div>复用命中 <b data-testid="conn-reuse-total">${esc(p.reuse_total)}</b> 次</div>
+      <div>驱逐空闲连接 <b>${esc(p.evicted_idle_total)}</b> 条</div>
+    </div>
+    <table>
+      <tbody>
+        <tr>
+          <th>物理占用（建连→关闭全计入）</th>
+          <td><b data-testid="conn-occupied">${esc(p.occupied_total)}</b> / ${esc(p.max_total)}
+            <span class="muted">峰值 ${esc(p.occupied_peak)}</span></td>
+          <th>建连中</th><td data-testid="conn-connecting">${esc(p.connecting)}</td>
+          <th>使用中</th><td data-testid="conn-in-use">${esc(p.in_use)}</td>
+          <th>空闲</th><td data-testid="conn-idle">${esc(p.idle)}</td>
+          <th>关闭中</th><td>${esc(p.closing)}</td>
+        </tr>
+        <tr>
+          <th>查询名额（A/B 共享）</th>
+          <td><b data-testid="query-active">${esc(p.query_active)}</b> / ${esc(p.query_slots)}
+            <span class="muted">空闲 ${esc(p.query_free)}</span></td>
+          <th>录入预留名额</th>
+          <td colspan="3"><b data-testid="write-active">${p.write_active ? "使用中" : "空闲"}</b>
+            （共 ${esc(p.write_slots)} 个，当前可写=${p.write_free ? "是" : "否"}）</td>
+          <th>建连失败</th><td>${esc(p.connect_errors_total)}</td>
+        </tr>
+      </tbody>
+    </table>
+    <table style="margin-top:8px;">
+      <thead><tr><th>节点</th><th>累计新建</th><th>使用中</th><th>建连中</th><th>空闲</th><th>累计关闭</th></tr></thead>
+      <tbody>${nodeRow("A")}${nodeRow("B")}</tbody>
+    </table>`;
+}
+
 async function refresh() {
   try {
     const s = await api("/api/status");
     const c = s.cluster;
+    renderPool(s.pool);
     const rows = [
       ["切换阶段", `<span class="badge phase-${c.phase}">${c.phase}</span>`],
       ["当前写入主库", `<b>${esc(c.leader)}</b>`],
@@ -174,7 +240,13 @@ $("query-form").addEventListener("submit", async (ev) => {
       `<table><thead><tr><th>ID</th><th>内容</th><th>写入节点</th><th>时间</th></tr></thead><tbody>` +
       r.records.map(x=>`<tr><td>${x.id}</td><td>${esc(x.content)}</td><td>${esc(x.written_by)}</td><td>${esc(x.created_at)}</td></tr>`).join("")
       + "</tbody></table>";
-  } catch (e) { showMsg("查询失败：" + e.message, "err"); }
+  } catch (e) {
+    if (e.status === 503) {
+      showMsg(`查询名额已满，请稍后重试：${e.message}`, "warn");
+    } else {
+      showMsg("查询失败：" + e.message, "err");
+    }
+  }
 });
 
 $("switch-form").addEventListener("submit", async (ev) => {
@@ -197,6 +269,34 @@ $("replay-form").addEventListener("submit", async (ev) => {
     showMsg(`节点 ${r.node} 回放已${r.replay_paused?"暂停（切换将在超时后回滚）":"恢复，重新发起切换即可成功"}`, r.replay_paused?"warn":"ok");
   } catch (e) { showMsg("回放控制失败：" + e.message, "err"); }
   refresh();
+});
+
+$("diag-form").addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button");
+  if (!btn) return;
+  const msg = $("diag-msg");
+  const runOne = async (node, seconds) => {
+    const r = await fetch(`/api/diag/slow-query?node=${node}&seconds=${seconds}`);
+    const data = await r.json().catch(()=>({}));
+    return {status: r.status, data};
+  };
+  if (btn.id === "slow-a" || btn.id === "slow-b") {
+    const node = btn.id === "slow-a" ? "A" : "B";
+    msg.textContent = `正在 ${node} 占用查询名额 8 秒…`;
+    const r = await runOne(node, 8);
+    msg.textContent = r.status === 200
+      ? `${node} 慢查询结束，名额已释放（${r.data.elapsed}s）`
+      : `被拒 HTTP ${r.status}：${r.data?.detail?.message || "查询名额已满，请重试"}`;
+    refresh();
+  }
+  if (btn.id === "burst4-a") {
+    msg.textContent = "4 个慢查询并发发出，约 8 秒后汇总…";
+    const rs = await Promise.all([1,2,3,4].map(() => runOne("A", 8)));
+    const ok = rs.filter(r => r.status === 200).length;
+    const rejected = rs.filter(r => r.status === 503).length;
+    msg.textContent = `结果：${ok} 个占用成功，${rejected} 个因 3 个名额已满收到 503 提示重试（符合预期应为 3 成功 / 1 拒绝）`;
+    refresh();
+  }
 });
 
 refresh();

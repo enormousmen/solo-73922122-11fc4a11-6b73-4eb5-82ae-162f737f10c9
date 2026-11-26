@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS demo_records (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 GRANT SELECT, INSERT ON demo_records TO ${PG_APP_USER};
-GRANT USAGE, ALL ON SEQUENCE demo_records_id_seq TO ${PG_APP_USER};
+-- BIGSERIAL 插入需要序列 USAGE；“USAGE, ALL” 不是合法语法（权限列表要么
+-- 逐项列举，要么单独 ALL），这里只授插入所必需的 USAGE。
+GRANT USAGE ON SEQUENCE demo_records_id_seq TO ${PG_APP_USER};
 SQL
 
 echo "init: roles and demo_records table created"

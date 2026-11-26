@@ -10,3 +10,9 @@
 __pycache__/
 .pytest_cache/
 /tmp/
+
+# 本地引导的 pip 与依赖目录
+/.pydeps/
+/.bootstrap/
+/pgtest/
+/pgpool/
